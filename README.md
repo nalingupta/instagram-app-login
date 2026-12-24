@@ -11,6 +11,8 @@ It doesn't solve or skip any check: what Instagram asks for goes to the person w
 
     go build -tags goolm
 
+It needs Go 1.27.
+
 ## Use
 
 One process is one login. It reads and writes lines of JSON. The first line starts it:
@@ -36,10 +38,9 @@ It then writes these, one per line:
 | `choose` | `{"choice": "one of the options"}` |
 | `code` | `{"code": "…"}` |
 | `puzzle` | `{"code": "the characters in the image"}` |
-| `approve` | Nothing. It continues once the user has approved the login in their Instagram app. |
 
-If Instagram opens with an approval, it stays there and keeps asking whether it was approved, also while the user looks at the other
-ways. Its answers are logged by the names of what they run, without values.
+Approving the login in the Instagram app isn't offered, because Instagram never answered that it was approved. If there is no other way,
+the login ends with the error `only_approval`.
 
 If a step has `"another": true` or `"resend": true`, `{"action": "another"}` or `{"action": "resend"}` works too.
 Closing the input ends the program.

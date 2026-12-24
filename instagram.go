@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
-	"time"
 
 	"github.com/rs/zerolog"
 	"go.mau.fi/mautrix-meta/pkg/instameow"
@@ -33,11 +32,7 @@ type App struct {
 var app = App{useragent.IGAndroidUserAgent, bloks.BloksVersionInstagramAndroid, useragent.IGAndroidCapabilities}
 
 // Instagram is the real one.
-type Instagram struct {
-	client   *instameow.Client
-	teller   *Teller
-	approval *Approval
-}
+type Instagram struct{ client *instameow.Client }
 
 func NewInstagram(proxy string, phone Phone, teller *Teller) (*Instagram, error) {
 	settings := exhttp.SensibleClientSettings
@@ -80,52 +75,19 @@ func NewInstagram(proxy string, phone Phone, teller *Teller) (*Instagram, error)
 			return save()
 		},
 	})
-	return &Instagram{client: client, teller: teller}, nil
+	return &Instagram{client}, nil
 }
 
 func (i *Instagram) Do(ctx context.Context, input map[string]string) (*bridgev2.LoginStep, error) {
 	if input == nil {
 		input = map[string]string{}
 	}
-	if i.approval == nil && input["password"] != "" {
-		// Without the password this only opens the login, which happens first anyway.
-		if step, err := i.client.DoInstagramCAALoginSteps(ctx, map[string]string{"username": input["username"]}); err != nil {
-			return step, err
-		}
-		if browser := browserOf(i.client); browser != nil {
-			i.approval = watch(browser, i.teller)
-		} else {
-			i.teller.Log("The library's screens can't be watched")
-		}
-	}
-	step, err := i.client.DoInstagramCAALoginSteps(ctx, input)
-	if i.approval != nil && i.approval.recover(err) {
-		return i.client.DoInstagramCAALoginSteps(ctx, map[string]string{})
-	}
-	return step, err
+	return i.client.DoInstagramCAALoginSteps(ctx, input)
 }
 
-func (i *Instagram) Back(ctx context.Context) error {
-	back := func() error { return i.client.CancelInstagramCAALoginStep(ctx) }
-	if i.approval == nil {
-		return back()
-	}
-	return i.approval.leave(back)
-}
+func (i *Instagram) Back(ctx context.Context) error { return i.client.CancelInstagramCAALoginStep(ctx) }
 
-func (i *Instagram) Listening() time.Duration {
-	if i.approval == nil || i.approval.poll == nil {
-		return 0
-	}
-	return i.approval.interval
-}
-
-func (i *Instagram) Listen(ctx context.Context) bool { return i.approval.listen(ctx) }
-
-func (i *Instagram) Restart() {
-	i.client.ClearInstagramCAALoginState()
-	i.approval = nil
-}
+func (i *Instagram) Restart() { i.client.ClearInstagramCAALoginState() }
 
 func (i *Instagram) Session() *types.InstagramNativeSession {
 	return i.client.GetInstagramNativeSession()

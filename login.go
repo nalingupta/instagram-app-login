@@ -8,7 +8,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"time"
 
 	"go.mau.fi/mautrix-meta/pkg/instameow"
 	"go.mau.fi/mautrix-meta/pkg/messagix/bloks"
@@ -25,7 +24,6 @@ const (
 	anotherWay = "Try another way"
 
 	maxAutomatic = 10 // Questions in a row that are answered without the user.
-	maxLostPolls = 5  // While waiting for an approval, the connection may fail this often in a row.
 )
 
 // What the library puts before Instagram's own words when something was wrong.
@@ -41,7 +39,9 @@ var knownErrors = []string{
 const codeIsComing = "Instagram is sending a new code"
 
 var (
-	dismiss  = regexp.MustCompile(`(?i)^(ok|okay|got it|try again|dismiss|close|cancel)$`)
+	dismiss = regexp.MustCompile(`(?i)^(ok|okay|got it|try again|dismiss|close|cancel)$`)
+	// Approving on another device isn't offered: Instagram never says that it was approved.
+	approval = regexp.MustCompile(`(?i)notification|another device`)
 	recovery = regexp.MustCompile(`(?i)forgot|reset|find (your|my) account|get help|sign up|create|learn more`)
 )
 
@@ -50,14 +50,12 @@ type Flow interface {
 	Do(ctx context.Context, input map[string]string) (*bridgev2.LoginStep, error)
 	Back(ctx context.Context) error // "Try another way" on the screen shown.
 	Restart()
-	Listening() time.Duration        // How often to ask about an approval while another question is shown. 0 if there is none.
-	Listen(ctx context.Context) bool // Asks once. Whether the login has moved on.
 	Session() *types.InstagramNativeSession
 }
 
 // Question is what the user has to answer now.
 type Question struct {
-	Kind    string   `json:"kind"` // credentials | choose | code | puzzle | approve
+	Kind    string   `json:"kind"` // credentials | choose | code | puzzle
 	Name    string   `json:"name"` // Which of Instagram's screens it is.
 	Text    string   `json:"text,omitempty"`
 	Error   string   `json:"error,omitempty"`
@@ -136,11 +134,6 @@ func (l *Login) Run(ctx context.Context, start Start) (err error) {
 		if start.Password == "" {
 			return nil
 		}
-		if question.Kind == "approve" {
-			input = map[string]string{}
-			step, err = l.awaitApproval(ctx, question)
-			continue
-		}
 		step, input, err = l.awaitAnswer(ctx, question)
 	}
 }
@@ -172,9 +165,7 @@ func (l *Login) read(step *bridgev2.LoginStep) (*Question, error) {
 	}
 	switch step.Type {
 	case bridgev2.LoginStepTypeDisplayAndWait:
-		question.Kind = "approve"
-		question.Another = step.DisplayAndWaitParams != nil && step.DisplayAndWaitParams.CanCancel
-		return question, nil
+		return nil, errOnlyApproval // The library only gets here if there is no other way.
 	case bridgev2.LoginStepTypeUserInput:
 	default:
 		if name == "recaptcha" {
@@ -189,7 +180,12 @@ func (l *Login) read(step *bridgev2.LoginStep) (*Question, error) {
 	field := params.Fields[0]
 	question.field, question.Another = field.ID, params.CanCancel
 	for _, option := range field.Options {
-		question.Options = append(question.Options, option.Value)
+		if name != "mfa_type" || !approval.MatchString(option.Value) {
+			question.Options = append(question.Options, option.Value)
+		}
+	}
+	if name == "mfa_type" && len(question.Options) == 0 {
+		return nil, errOnlyApproval
 	}
 	switch {
 	case name == "email_password" || name == "password":
@@ -252,20 +248,8 @@ func (l *Login) ownAnswer(question *Question) map[string]string {
 func (l *Login) awaitAnswer(ctx context.Context, question *Question) (step *bridgev2.LoginStep, input map[string]string, err error) {
 	for {
 		var answer Answer
-		var listen <-chan time.Time
-		if pause := l.flow.Listening(); pause > 0 {
-			listen = time.After(pause)
-		}
 		select {
 		case answer = <-l.answers:
-		case <-listen:
-			if l.flow.Listen(ctx) {
-				l.teller.Log("The login was approved while another question was shown")
-				input = map[string]string{}
-				step, err = l.do(ctx, input)
-				return step, input, err
-			}
-			continue
 		case <-ctx.Done():
 			return nil, nil, ctx.Err()
 		}
@@ -305,53 +289,6 @@ func (l *Login) awaitAnswer(ctx context.Context, question *Question) (step *brid
 	}
 }
 
-// awaitApproval asks Instagram until the login is approved, unless the user wants another way.
-func (l *Login) awaitApproval(ctx context.Context, question *Question) (*bridgev2.LoginStep, error) {
-	type result struct {
-		step *bridgev2.LoginStep
-		err  error
-	}
-	waiting, stop := context.WithCancelCause(ctx)
-	defer stop(nil)
-	done := make(chan result, 1)
-	ask := func() {
-		defer func() {
-			if problem := recover(); problem != nil {
-				done <- result{err: fmt.Errorf("%v", problem)}
-			}
-		}()
-		step, err := l.do(waiting, nil)
-		done <- result{step, err}
-	}
-	go ask()
-	started, lost := time.Now(), 0
-	for {
-		select {
-		case answer := <-l.answers:
-			if answer.Action == "another" && question.Another {
-				stop(bridgev2.ErrLoginStepCancelled)
-			}
-		case got := <-done:
-			switch {
-			case got.err == nil:
-				l.teller.Log(fmt.Sprintf("The wait for the approval ended after %d seconds", int(time.Since(started).Seconds())))
-				return got.step, nil
-			case errors.Is(context.Cause(waiting), bridgev2.ErrLoginStepCancelled) && ctx.Err() == nil:
-				if err := l.flow.Back(ctx); err != nil {
-					return nil, err
-				}
-				return l.do(ctx, nil)
-			case (errors.Is(got.err, httpclient.ErrRequestFailed) || errors.Is(got.err, httpclient.ErrResponseReadFailed)) && lost < maxLostPolls && ctx.Err() == nil:
-				lost++
-				l.teller.Log("The connection failed while waiting for the approval, so it asks again")
-				go ask()
-			default:
-				return nil, got.err
-			}
-		}
-	}
-}
-
 // words separates what Instagram says from what was wrong. Texts of the library itself are left out: the caller has its own.
 func words(message l10n.Message) (text, problem string) {
 	if message.IsLocalizable() {
@@ -378,8 +315,10 @@ func words(message l10n.Message) (text, problem string) {
 
 const errorPrefix = "FI.MAU.META_"
 
+var errOnlyApproval = errors.New("instagram only offers to approve the login on another device")
+
 var errorCodes = map[string]string{
-	"AFAD_STOPPED": "not_approved", "GOOGLE_RECAPTCHA": "puzzle", "PASSKEY_MANDATORY": "passkey", "OAUTH_MANDATORY": "google",
+	"GOOGLE_RECAPTCHA": "puzzle", "PASSKEY_MANDATORY": "passkey", "OAUTH_MANDATORY": "google",
 	"NO_SUPPORTED_MFA": "no_way", "NO_SMS_AVAILABLE": "no_sms", "RATE_LIMITED": "limited", "ACCOUNT_SUSPENDED": "locked",
 	"ACCOUNT_RECOVERY_REQUIRED": "check_app", "PASSWORD_RESET_REQUIRED": "reset_password", "UNINFORMATIVE_ERROR": "no_reason",
 	"CHALLENGE_ERROR": "check_app", "CHECKPOINT_ERROR": "check_app", "CONSENT_ERROR": "check_app", "PHONE_NUMBER": "no_reason", "MATRIX_ID": "no_reason",
@@ -389,6 +328,8 @@ func describe(err error) string {
 	var known bridgev2.RespError
 	var checkpoint bloks.CheckpointError
 	switch {
+	case errors.Is(err, errOnlyApproval):
+		return "only_approval"
 	case errors.Is(err, httpclient.ErrRateLimited), bloks.IsRateLimitError(err):
 		return "limited"
 	case errors.Is(err, httpclient.ErrAccountSuspended):

@@ -28,32 +28,22 @@ type fakeFlow struct {
 	got     []map[string]string
 	backs   int
 	restart int
-
-	listening time.Duration
-	listened  int
-	session   *types.InstagramNativeSession
+	session *types.InstagramNativeSession
 }
 
 type turn struct {
 	step *bridgev2.LoginStep
 	err  error
-	wait bool // For an approval that comes only when the test says so, or never.
 }
 
 func (f *fakeFlow) Do(ctx context.Context, input map[string]string) (*bridgev2.LoginStep, error) {
 	f.got = append(f.got, maps.Clone(input))
 	next := f.turns[0]
 	f.turns = f.turns[1:]
-	if next.wait {
-		<-ctx.Done()
-		return nil, bridgev2.ErrLoginStepCancelled
-	}
 	return next.step, next.err
 }
 
 func (f *fakeFlow) Back(context.Context) error             { f.backs++; return nil }
-func (f *fakeFlow) Listening() time.Duration               { return f.listening }
-func (f *fakeFlow) Listen(context.Context) bool            { f.listened++; return f.listened == 3 }
 func (f *fakeFlow) Restart()                               { f.restart++ }
 func (f *fakeFlow) Session() *types.InstagramNativeSession { return f.session }
 
@@ -78,10 +68,10 @@ func saying(step *bridgev2.LoginStep, text string, canCancel bool) *bridgev2.Log
 	return step
 }
 
-func approval(canCancel bool) *bridgev2.LoginStep {
+func approvalStep() *bridgev2.LoginStep {
 	return &bridgev2.LoginStep{
 		Type: bridgev2.LoginStepTypeDisplayAndWait, StepID: "fi.mau.meta.instagram.caa.afad_wait", Instructions: l10n.Unlocalized("Check your iPhone"),
-		DisplayAndWaitParams: &bridgev2.LoginDisplayAndWaitParams{CanCancel: canCancel},
+		DisplayAndWaitParams: &bridgev2.LoginDisplayAndWaitParams{},
 	}
 }
 
@@ -166,7 +156,7 @@ func TestPasswordAlone(t *testing.T) {
 
 func TestChoosingATextMessageAndAWrongCode(t *testing.T) {
 	k := start(t,
-		turn{step: ask("mfa_type", "mfatype", "Notification on another device", "Text message")},
+		turn{step: ask("mfa_type", "mfatype", "Email", "Text message")},
 		turn{step: saying(ask("sms", "sms_code"), "Enter the code we sent to +1 *** 42", true)},
 		turn{step: saying(ask("sms", "sms_code"), "Instagram rejected that code. Enter the code we sent to +1 *** 42", true)},
 		done,
@@ -226,40 +216,21 @@ func TestTheScreenThatAsksWhatToDoIsOneCodeQuestion(t *testing.T) {
 	}
 }
 
-func TestAnApprovalContinuesByItself(t *testing.T) {
-	k := start(t, turn{step: approval(false)}, turn{err: fmt.Errorf("AFAD callback: %w", httpclient.ErrRequestFailed)}, done)
-	if q := k.question("approve"); q.Text != "Check your iPhone" || q.Another {
+func TestAnApprovalIsNeverOffered(t *testing.T) {
+	k := start(t, turn{step: ask("mfa_type", "mfatype", "Notification on another device", "Email")}, done)
+	if q := k.question("choose"); len(q.Options) != 1 || q.Options[0] != "Email" {
 		t.Fatalf("%+v", q)
 	}
-	k.finished()
-}
-
-func TestAnotherWayInsteadOfAnApproval(t *testing.T) {
-	k := start(t, turn{step: approval(true)}, turn{wait: true}, turn{step: ask("mfa_type", "mfatype", "Email", "Notification")}, done)
-	k.question("approve")
-	k.answers <- Answer{Action: "another"}
-	k.question("choose")
+	k.answers <- Answer{Choice: "Notification on another device"} // Ignored.
 	k.answers <- Answer{Choice: "Email"}
 	k.finished()
-	if k.flow.backs != 1 {
-		t.Fatal("it didn't go back")
+	k.gave(1, map[string]string{"mfatype": "Email"})
+}
+
+func TestWithOnlyAnApprovalTheLoginEnds(t *testing.T) {
+	for _, step := range []*bridgev2.LoginStep{approvalStep(), ask("mfa_type", "mfatype", "Notification on another device")} {
+		start(t, turn{step: step}).failed("only_approval")
 	}
-}
-
-func TestAnApprovalCountsWhileAnotherQuestionIsShown(t *testing.T) {
-	k := start(t, turn{step: approval(true)}, turn{wait: true}, turn{step: ask("mfa_type", "mfatype", "Email", "Notification")}, done)
-	k.question("approve")
-	k.flow.listening = time.Millisecond
-	k.answers <- Answer{Action: "another"}
-	k.question("choose")
-	k.finished()
-	k.gave(3, map[string]string{})
-}
-
-func TestADeniedApproval(t *testing.T) {
-	k := start(t, turn{step: approval(false)}, turn{err: fmt.Errorf("AFAD callback: %w", loginerrors.AFADStopped)})
-	k.question("approve")
-	k.failed("not_approved")
 }
 
 func TestAWrongPasswordInAMessage(t *testing.T) {

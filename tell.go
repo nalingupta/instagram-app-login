@@ -40,7 +40,7 @@ func (t *Teller) Tell(message Message) {
 	_ = t.out.Encode(message)
 }
 
-// Log leaves out what was just said, because waiting for an approval repeats the same request.
+// Log leaves out what was just said.
 func (t *Teller) Log(line string) {
 	t.lock.Lock()
 	repeated := line == t.last
