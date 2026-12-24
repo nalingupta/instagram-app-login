@@ -38,6 +38,9 @@ It then writes these, one per line:
 | `puzzle` | `{"code": "the characters in the image"}` |
 | `approve` | Nothing. It continues once the user has approved the login in their Instagram app. |
 
+If Instagram opens with an approval, it stays there and keeps asking whether it was approved, also while the user looks at the other
+ways. Its answers are logged by the names of what they run, without values.
+
 If a step has `"another": true` or `"resend": true`, `{"action": "another"}` or `{"action": "resend"}` works too.
 Closing the input ends the program.
 

@@ -50,6 +50,8 @@ type Flow interface {
 	Do(ctx context.Context, input map[string]string) (*bridgev2.LoginStep, error)
 	Back(ctx context.Context) error // "Try another way" on the screen shown.
 	Restart()
+	Listening() time.Duration        // How often to ask about an approval while another question is shown. 0 if there is none.
+	Listen(ctx context.Context) bool // Asks once. Whether the login has moved on.
 	Session() *types.InstagramNativeSession
 }
 
@@ -250,8 +252,20 @@ func (l *Login) ownAnswer(question *Question) map[string]string {
 func (l *Login) awaitAnswer(ctx context.Context, question *Question) (step *bridgev2.LoginStep, input map[string]string, err error) {
 	for {
 		var answer Answer
+		var listen <-chan time.Time
+		if pause := l.flow.Listening(); pause > 0 {
+			listen = time.After(pause)
+		}
 		select {
 		case answer = <-l.answers:
+		case <-listen:
+			if l.flow.Listen(ctx) {
+				l.teller.Log("The login was approved while another question was shown")
+				input = map[string]string{}
+				step, err = l.do(ctx, input)
+				return step, input, err
+			}
+			continue
 		case <-ctx.Done():
 			return nil, nil, ctx.Err()
 		}

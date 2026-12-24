@@ -28,7 +28,10 @@ type fakeFlow struct {
 	got     []map[string]string
 	backs   int
 	restart int
-	session *types.InstagramNativeSession
+
+	listening time.Duration
+	listened  int
+	session   *types.InstagramNativeSession
 }
 
 type turn struct {
@@ -49,6 +52,8 @@ func (f *fakeFlow) Do(ctx context.Context, input map[string]string) (*bridgev2.L
 }
 
 func (f *fakeFlow) Back(context.Context) error             { f.backs++; return nil }
+func (f *fakeFlow) Listening() time.Duration               { return f.listening }
+func (f *fakeFlow) Listen(context.Context) bool            { f.listened++; return f.listened == 3 }
 func (f *fakeFlow) Restart()                               { f.restart++ }
 func (f *fakeFlow) Session() *types.InstagramNativeSession { return f.session }
 
@@ -239,6 +244,16 @@ func TestAnotherWayInsteadOfAnApproval(t *testing.T) {
 	if k.flow.backs != 1 {
 		t.Fatal("it didn't go back")
 	}
+}
+
+func TestAnApprovalCountsWhileAnotherQuestionIsShown(t *testing.T) {
+	k := start(t, turn{step: approval(true)}, turn{wait: true}, turn{step: ask("mfa_type", "mfatype", "Email", "Notification")}, done)
+	k.question("approve")
+	k.flow.listening = time.Millisecond
+	k.answers <- Answer{Action: "another"}
+	k.question("choose")
+	k.finished()
+	k.gave(3, map[string]string{})
 }
 
 func TestADeniedApproval(t *testing.T) {
